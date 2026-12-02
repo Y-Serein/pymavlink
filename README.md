@@ -4,6 +4,13 @@ This is a Python implementation of the MAVLink protocol.
 It includes a source code generator (generator/mavgen.py) to create MAVLink protocol implementations for other programming languages as well.
 Also contains tools for analyzing flight logs.
 
+On this fork, set `MAVLINK_PRIVATE16=1` before starting a Python tool to
+use the Private16 MAVLink 2 header with a Private16 peer. For example,
+`MAVLINK_PRIVATE16=1 mavproxy.py --source-system=257` selects the extended
+header for this process. Omit the variable for standard framing. MAVLink 1
+frames retain their 8-bit system ID. Standard and Private16 MAVLink 2 use
+the same start byte, so use a separate process for links of each type.
+
 # Documentation
 
 Please see http://ardupilot.org/dev/docs/mavlink-commands.html for mavlink command reference.

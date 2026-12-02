@@ -60,7 +60,7 @@ def mavlink10():
 
 def mavlink20():
     '''return True if using MAVLink 2.0'''
-    return 'MAVLINK20' in os.environ
+    return 'MAVLINK20' in os.environ or os.environ.get('MAVLINK_PRIVATE16') == '1'
 
 def evaluate_expression(expression, vars, nocondition=False):
     '''evaluation an expression'''
@@ -121,7 +121,7 @@ def set_dialect(dialect, with_type_annotations=None):
         with_type_annotations = supports_type_annotations
 
     legacy_python_module = "python2." if not with_type_annotations else ""
-    if 'MAVLINK20' in os.environ:
+    if mavlink20():
         wire_protocol = mavparse.PROTOCOL_2_0
         modname = "pymavlink.dialects.v20." + legacy_python_module + dialect
     elif mavlink is None or mavlink.WIRE_PROTOCOL_VERSION == "1.0" or not 'MAVLINK09' in os.environ:
@@ -141,6 +141,8 @@ def set_dialect(dialect, with_type_annotations=None):
     components = modname.split('.')
     for comp in components[1:]:
         mod = getattr(mod, comp)
+    if os.environ.get('MAVLINK_PRIVATE16') == '1' and not getattr(mod, 'PRIVATE16', False):
+        raise RuntimeError("Regenerate or reinstall the Private16 Python MAVLink 2 dialect before using MAVLINK_PRIVATE16=1")
     current_dialect = dialect
     mavlink = mod
 
@@ -1539,12 +1541,17 @@ class mavmmaplog(mavlogfile):
                 mlen += 8
                 data_ofs = 14
             elif marker == MARKER_V2:
-                if ofs+8+10 > self.data_len:
+                data_ofs = 8 + mavlink.HEADER_LEN_V2
+                if ofs + data_ofs > self.data_len:
                     break
-                mtype = u_ord(self.data_map[ofs+15]) | (u_ord(self.data_map[ofs+16])<<8) | (u_ord(self.data_map[ofs+17])<<16)
-                mlen += 12
-                data_ofs = 18
-                incompat_flags = u_ord(self.data_map[ofs+10])
+                msgid_ofs = ofs + data_ofs - 3
+                mtype = u_ord(self.data_map[msgid_ofs]) | (u_ord(self.data_map[msgid_ofs+1])<<8) | (u_ord(self.data_map[msgid_ofs+2])<<16)
+                flags_ofs = ofs + 10
+                if getattr(mavlink, 'PRIVATE16', False):
+                    mlen += u_ord(self.data_map[flags_ofs]) << 8
+                    flags_ofs += 1
+                mlen += mavlink.HEADER_LEN_V2 + 2
+                incompat_flags = u_ord(self.data_map[flags_ofs])
                 if incompat_flags & mavlink.MAVLINK_IFLAG_SIGNED:
                     mlen += mavlink.MAVLINK_SIGNATURE_BLOCK_LEN
             else:

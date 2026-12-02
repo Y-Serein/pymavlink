@@ -139,7 +139,11 @@ DIALECT = "${DIALECT}"
 PROTOCOL_MARKER_V1 = 0xFE
 PROTOCOL_MARKER_V2 = 0xFD
 HEADER_LEN_V1 = 6
-HEADER_LEN_V2 = 10
+# Private16 uses little-endian uint16 fields for payload length and source ID.
+PRIVATE16 = WIRE_PROTOCOL_VERSION == "2.0" and os.environ.get("MAVLINK_PRIVATE16") == "1"
+V2_HEADER_FIELDS = "HBBBHBHB" if PRIVATE16 else "BBBBBBHB"
+HEADER_LEN_V2 = struct.calcsize("<B" + V2_HEADER_FIELDS)
+PRIVATE16_MAX_PAYLOAD_LEN = 262  # generator/C/include_v2.0/mavlink_types.h
 
 MAVLINK_SIGNATURE_BLOCK_LEN = 13
 
@@ -204,7 +208,7 @@ class MAVLink_header(object):
     def pack(self, force_mavlink1${type_bool_default})${type_bytes_ret}:
         if float(WIRE_PROTOCOL_VERSION) == 2.0 and not force_mavlink1:
             return struct.pack(
-                "<BBBBBBBHB",
+                "<B" + V2_HEADER_FIELDS,
                 ${protocol_marker},
                 self.mlen,
                 self.incompat_flags,
@@ -493,6 +497,15 @@ enums${type_dict_str_to_dict_int_to_enumentry} = {}
                         'enums["%s"][%d].param[%d] = """%s"""\n'
                         % (e.name, int(entry.value), int(param.index), description)
                     )
+
+        if e.name == "MAV_TYPE":
+            # Older Python tools use the names predating the tailsitter rename.
+            names = {entry.name for entry in e.entry}
+            for suffix in ("DUOROTOR", "QUADROTOR"):
+                old = "MAV_TYPE_VTOL_" + suffix
+                new = "MAV_TYPE_VTOL_TAILSITTER_" + suffix
+                if new in names and old not in names:
+                    outf.write("%s = %s\n" % (old, new))
 
 
 def generate_message_ids(outf, msgs):
@@ -837,9 +850,10 @@ class MAVLink(object):
         self.total_receive_errors = 0
         self.startup_time = time.time()
         self.signing = MAVLinkSigning()
-        self.mav20_unpacker = struct.Struct("<cBBBBBBHB")
+        self.mav20_unpacker = struct.Struct("<c" + V2_HEADER_FIELDS)
         self.mav10_unpacker = struct.Struct("<cBBBBB")
-        self.mav20_h3_unpacker = struct.Struct("BBB")
+        self.mav20_prefix = struct.Struct("<BHB" if PRIVATE16 else "BBB")
+        self.mav10_prefix = struct.Struct("BBB")
         self.mav_csum_unpacker = struct.Struct("<H")
         self.mav_sign_unpacker = struct.Struct("<IH")
 
@@ -920,12 +934,20 @@ class MAVLink(object):
             self.total_receive_errors += 1
             raise MAVError("invalid MAVLink prefix '%s'" % magic)
         self.have_prefix_error = False
-        if self.buf_len() >= 3:
-            sbuf = self.buf[self.buf_index : 3 + self.buf_index]
+        prefix = self.mav20_prefix if header_len == HEADER_LEN_V2 else self.mav10_prefix
+        if self.buf_len() >= prefix.size:
+            sbuf = self.buf[self.buf_index : self.buf_index + prefix.size]
             (magic, self.expected_length, incompat_flags) = cast(
                 ${type_tuple_int_int_int_cast},
-                self.mav20_h3_unpacker.unpack(sbuf),
+                prefix.unpack(sbuf),
             )
+            if PRIVATE16 and magic == PROTOCOL_MARKER_V2 and self.expected_length > PRIVATE16_MAX_PAYLOAD_LEN:
+                self.buf_index += 1
+                self.expected_length = header_len + 2
+                self.total_receive_errors += 1
+                if self.robust_parsing:
+                    return MAVLink_bad_data(sbuf[:1], "Invalid Private16 payload length")
+                raise MAVError("Invalid Private16 payload length")
             if magic == PROTOCOL_MARKER_V2 and (incompat_flags & MAVLINK_IFLAG_SIGNED):
                 self.expected_length += MAVLINK_SIGNATURE_BLOCK_LEN
             self.expected_length += header_len + 2
@@ -1006,7 +1028,7 @@ class MAVLink(object):
         """decode a buffer as a MAVLink message"""
         # decode the header
         if msgbuf[0] != PROTOCOL_MARKER_V1:
-            headerlen = 10
+            headerlen = HEADER_LEN_V2
             try:
                 magic, mlen, incompat_flags, compat_flags, seq, srcSystem, srcComponent, msgIdlow, msgIdhigh = cast(
                     ${type_tuple_bytes_eight_int_cast},
@@ -1142,7 +1164,8 @@ class MAVLink(object):
         if m._signed:
             m._link_id = msgbuf[-13]
         m._msgbuf = msgbuf
-        m._payload = msgbuf[6 : -(2 + signature_len)]
+        payload_start = headerlen if PRIVATE16 else 6
+        m._payload = msgbuf[payload_start : -(2 + signature_len)]
         m._crc = crc
         m._header = MAVLink_header(msgId, incompat_flags, compat_flags, mlen, seq, srcSystem, srcComponent)
         return m
