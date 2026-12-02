@@ -10,6 +10,8 @@ import os
 
 def generate(basename, xml):
     '''generate complete python implemenation'''
+    private16 = (xml[0].wire_protocol_version == "2.0"
+                 and os.environ.get("MAVLINK_PRIVATE16") == "1")
     msgs = []
     enums = []
     filelist = []
@@ -70,6 +72,8 @@ def generate(basename, xml):
     outf.write(
 """-- Auto generated MAVLink parsing script
 local mavlink_msgs = {{}}
+local private16 = {private16}
+local payload_offset = private16 and 15 or 13
 
 ---Lookup the message id for a given message name
 ---@param msgname string
@@ -102,16 +106,18 @@ function mavlink_msgs.decode_header(message)
   end
 
   -- fetch payload length
-  result.payload_length = string.unpack("<B", message, 4)
+  local offset
+  result.payload_length, offset = string.unpack(private16 and "<I2" or "<B", message, 4)
 
   -- fetch the incompat/compat flags
-  result.incompat_flags, result.compat_flags = string.unpack("<BB", message, 5)
+  result.incompat_flags, result.compat_flags, offset = string.unpack("<BB", message, offset)
 
   -- fetch seq/sysid/compid
-  result.seq, result.sysid, result.compid = string.unpack("<BBB", message, 7)
+  result.seq, result.sysid, result.compid, offset = string.unpack(
+    private16 and "<BI2B" or "<BBB", message, offset)
 
   -- fetch the message id
-  result.msgid = string.unpack("<I3", message, 10)
+  result.msgid = string.unpack("<I3", message, offset)
 
   return result
 end
@@ -138,11 +144,11 @@ end
 ---@return table|nil -- a table representing the contents of the message, or nill if decode failed
 function mavlink_msgs.decode(message, msg_map)
   local result = mavlink_msgs.decode_header(message)
-  local message_map = require("{module_root_rel}mavlink_msg_" .. msg_map[result.msgid])
-  if not message_map then
-    -- we don't know how to decode this message, bail on it
+  local msgname = msg_map[result.msgid]
+  if not msgname then
     return nil
   end
+  local message_map = require("{module_root_rel}mavlink_msg_" .. msgname)
 
   -- If we have a crc extra for this message then check it
   -- This ensures compatibility with message definitions generated before the crc check was added
@@ -150,7 +156,7 @@ function mavlink_msgs.decode(message, msg_map)
     -- crc of payload and header values
     local crc_buffer
     if result.protocol_version == 2 then
-      crc_buffer = string.sub(message, 4, 12 + result.payload_length)
+      crc_buffer = string.sub(message, 4, payload_offset + result.payload_length - 1)
 
     else
       -- V1 does not include all fields on the wire
@@ -160,7 +166,7 @@ function mavlink_msgs.decode(message, msg_map)
       crc_buffer = crc_buffer .. string.char(result.compid)
       crc_buffer = crc_buffer .. string.char(result.msgid)
       if result.payload_length > 0 then
-        crc_buffer = crc_buffer .. string.sub(message, 13, 12 + result.payload_length)
+        crc_buffer = crc_buffer .. string.sub(message, payload_offset, payload_offset + result.payload_length - 1)
       end
 
     end
@@ -174,7 +180,7 @@ function mavlink_msgs.decode(message, msg_map)
   end
 
   -- map all the fields out
-  local offset = 13
+  local offset = payload_offset
   for _,v in ipairs(message_map.fields) do
     if v[3] then
       result[v[1]] = {{}}
@@ -229,7 +235,7 @@ function mavlink_msgs.encode(msgname, message)
 end
 
 return mavlink_msgs
-""".format(module_root_rel=module_root_rel))
+""".format(module_root_rel=module_root_rel, private16=str(private16).lower()))
     outf.close()
     print("Generated %s OK" % basename)
 
